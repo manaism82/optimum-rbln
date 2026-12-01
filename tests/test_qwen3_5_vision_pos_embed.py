@@ -1,8 +1,10 @@
 """CPU-only checks for the Qwen3.5 vision position-embedding interpolation and its per-size cache.
 
-`RBLNQwen3_5VisionModel.fast_pos_embed_interpolate` runs on the host, so the methods are bound to a stand-in that
-carries only the attributes they read; no vision runtime is created. The reference is the uncached v0.12.0
-implementation (one `get_vision_interpolation_indices_and_weights` call over the whole `grid_thw`).
+`RBLNQwen3_5VisionModel.fast_pos_embed_interpolate` runs on the host, so most tests bind the methods to a stand-in that
+carries only the attributes they read; no vision runtime is created. `test_loaded_model_*` builds the real model class
+from a saved torch_artifacts.pth (without an NPU runtime), so `__post_init__` and the real config are covered too. The
+reference is the uncached v0.12.0 implementation (one `get_vision_interpolation_indices_and_weights` call over the
+whole `grid_thw`).
 """
 
 import json
@@ -26,6 +28,18 @@ from optimum.rbln import (
 NUM_GRID_PER_SIDE = 8
 HIDDEN = 16
 MERGE = 2
+VISION_CONFIG = {
+    "depth": 1,
+    "hidden_size": 64,
+    "num_heads": 2,
+    "intermediate_size": 128,
+    "out_hidden_size": 128,
+    "patch_size": 16,
+    "spatial_merge_size": MERGE,
+    "temporal_patch_size": 2,
+    "num_position_embeddings": NUM_GRID_PER_SIDE**2,
+    "in_channels": 3,
+}
 
 VISION_MODEL_CLASSES = [RBLNQwen3_5VisionModel, RBLNQwen3_5MoeVisionModel]
 VISION_CONFIG_CLASSES = [RBLNQwen3_5VisionModelConfig, RBLNQwen3_5MoeVisionModelConfig]
@@ -127,6 +141,48 @@ def test_cached_tensor_is_not_returned_to_the_caller():
     with torch.no_grad():
         model.fast_pos_embed_interpolate(grid_thw).add_(1.0)
         assert torch.equal(model.fast_pos_embed_interpolate(grid_thw), _reference(model, grid_thw))
+
+
+def _loaded_vision(tmp_path, model_cls, config_cls, **config_kwargs):
+    """The real vision model as loading a compiled directory builds it, minus the NPU runtime (`models=[None]`):
+    `__init__` -> `__post_init__` loads `visual/torch_artifacts.pth` and creates the position-embedding cache."""
+    hf_cls = model_cls._vision_model_class
+    hf_config = hf_cls.config_class(**VISION_CONFIG)
+    torch.manual_seed(0)
+    hf_model = hf_cls(hf_config).eval()
+    rbln_config = model_cls.update_rbln_config(
+        preprocessors=None,
+        model=hf_model,
+        model_config=hf_config,
+        rbln_config=config_cls(max_seq_len=[256], npu="RBLN-CR13", **config_kwargs),
+    )
+    rbln_config.freeze()
+    (tmp_path / "visual").mkdir()
+    model_cls.save_torch_artifacts(hf_model, tmp_path, "visual", rbln_config)
+    model = model_cls([None], hf_config, rbln_config, model_save_dir=tmp_path, subfolder="visual")
+    return model, hf_model
+
+
+@pytest.mark.parametrize("model_cls, config_cls", list(zip(VISION_MODEL_CLASSES, VISION_CONFIG_CLASSES)))
+@pytest.mark.parametrize(
+    "config_kwargs, cached_sizes",
+    [
+        ({}, [(6, 6), (4, 4), (8, 8)]),  # default: 16 sizes
+        ({"pos_embed_cache_size": 2}, [(4, 4), (8, 8)]),
+        ({"pos_embed_cache_size": 0}, []),
+    ],
+    ids=["default", "2", "0"],
+)
+def test_loaded_model_honours_the_cache_size(tmp_path, model_cls, config_cls, config_kwargs, cached_sizes):
+    model, hf_model = _loaded_vision(tmp_path, model_cls, config_cls, **config_kwargs)
+    assert torch.equal(model.pos_embed.weight, hf_model.pos_embed.weight)
+    assert model.rbln_config.pos_embed_cache_size == config_kwargs.get("pos_embed_cache_size", 16)
+    assert model._pos_embed_cache == OrderedDict()
+    with torch.no_grad():
+        for grid in ([[1, 4, 4]], [[1, 6, 6]], [[2, 4, 4], [1, 8, 8]]):
+            grid_thw = torch.tensor(grid)
+            assert torch.equal(model.fast_pos_embed_interpolate(grid_thw), _reference(model, grid_thw))
+    assert list(model._pos_embed_cache) == cached_sizes
 
 
 @pytest.mark.parametrize("config_cls", VISION_CONFIG_CLASSES)
