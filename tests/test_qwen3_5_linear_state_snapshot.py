@@ -29,11 +29,16 @@ import pytest
 import rebel  # noqa: F401  (registers rbln_custom_ops / rbln ops)
 import torch
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5ForCausalLM,
+    Qwen3_5ForConditionalGeneration,
+    Qwen3_5TextModel,
+)
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeForCausalLM,
     Qwen3_5MoeForConditionalGeneration,
+    Qwen3_5MoeTextModel,
 )
 
 from optimum.rbln import (
@@ -41,10 +46,16 @@ from optimum.rbln import (
     RBLNQwen3_5ForCausalLMConfig,
     RBLNQwen3_5ForConditionalGeneration,
     RBLNQwen3_5ForConditionalGenerationConfig,
+    RBLNQwen3_5ModelConfig,
     RBLNQwen3_5MoeForCausalLM,
     RBLNQwen3_5MoeForCausalLMConfig,
     RBLNQwen3_5MoeForConditionalGeneration,
     RBLNQwen3_5MoeForConditionalGenerationConfig,
+    RBLNQwen3_5MoeModelConfig,
+    RBLNQwen3_5MoeTextModel,
+    RBLNQwen3_5MoeTextModelConfig,
+    RBLNQwen3_5TextModel,
+    RBLNQwen3_5TextModelConfig,
 )
 from optimum.rbln.transformers.models.decoderonly.decoderonly_runtime_utils import RBLNRuntimeModel
 from optimum.rbln.transformers.models.qwen3_5 import qwen3_5_runtime_utils
@@ -118,8 +129,9 @@ def _rbln_config(cls, snapshot_slots=_UNSET, **kwargs):
     kw = {**COMMON_RBLN, **kwargs}
     if snapshot_slots is not _UNSET:
         kw["linear_state_snapshot_slots"] = snapshot_slots
-    if not issubclass(cls, RBLNQwen3_5ForCausalLMConfig):
+    if "visual" in cls.submodules:
         kw.setdefault("visual", {"max_seq_len": 256, "npu": kw["npu"]})
+        kw.setdefault("use_inputs_embeds", True)  # RBLNQwen3_5ModelConfig requires it but does not default to it
     return cls(**kw)
 
 
@@ -716,6 +728,7 @@ MIXED_TEXT_CONFIG = {
     "num_hidden_layers": 4,
     "layer_types": ["linear_attention"] * 3 + ["full_attention"],
 }
+MOE_TEXT_CONFIG = {**MIXED_TEXT_CONFIG, **MOE_FIELDS}
 _LINEAR_STATES = [
     entry
     for i in range(3)
@@ -856,6 +869,14 @@ def test_decode_reads_and_writes_only_live_rows():
 
 CONFIG_CLASSES = [RBLNQwen3_5ForConditionalGenerationConfig, RBLNQwen3_5MoeForConditionalGenerationConfig]
 CAUSAL_CONFIG_CLASSES = [RBLNQwen3_5ForCausalLMConfig, RBLNQwen3_5MoeForCausalLMConfig]
+# Bare backbones (no LM head): they cannot generate, so they have no decoder whose batch sizes K constrains.
+PREFILL_ONLY_CONFIG_CLASSES = [
+    RBLNQwen3_5TextModelConfig,
+    RBLNQwen3_5MoeTextModelConfig,
+    RBLNQwen3_5ModelConfig,
+    RBLNQwen3_5MoeModelConfig,
+]
+ALL_CONFIG_CLASSES = CONFIG_CLASSES + CAUSAL_CONFIG_CLASSES + PREFILL_ONLY_CONFIG_CLASSES
 
 
 @pytest.mark.parametrize("config_cls", CONFIG_CLASSES + CAUSAL_CONFIG_CLASSES)
@@ -867,25 +888,59 @@ def test_snapshot_rows_require_single_full_batch_decoder(config_cls, decoder_bat
     assert _rbln_config(config_cls, 0, decoder_batch_sizes=list(decoder_batch_sizes)).linear_state_snapshot_slots == 0
 
 
-@pytest.mark.parametrize("config_cls", CONFIG_CLASSES + CAUSAL_CONFIG_CLASSES)
+@pytest.mark.parametrize("config_cls", ALL_CONFIG_CLASSES)
 @pytest.mark.parametrize("bad", [-1, 1.5, True, "2", None])
 def test_invalid_snapshot_slots_raise(config_cls, bad):
     with pytest.raises(ValueError, match="linear_state_snapshot_slots"):
         _rbln_config(config_cls, bad)
 
 
-@pytest.mark.parametrize("config_cls", CONFIG_CLASSES + CAUSAL_CONFIG_CLASSES)
+@pytest.mark.parametrize("config_cls", ALL_CONFIG_CLASSES)
 def test_snapshot_slots_accepted(config_cls):
     config = _rbln_config(config_cls, 3, decoder_batch_sizes=[BATCH_SIZE])
     assert config.linear_state_snapshot_slots == 3
     assert _rbln_config(config_cls).linear_state_snapshot_slots == 0
 
 
+@pytest.mark.parametrize("config_cls", PREFILL_ONLY_CONFIG_CLASSES)
+def test_prefill_only_configs_take_snapshot_slots_without_a_decoder(config_cls):
+    config = _rbln_config(config_cls, SNAPSHOT_SLOTS)
+    assert config.can_generate is False and config.decoder_batch_sizes is None
+    assert config.linear_state_snapshot_slots == SNAPSHOT_SLOTS
+
+
+@pytest.mark.parametrize(
+    "hf_cls, rbln_cls, config_cls, text_config",
+    [
+        (Qwen3_5TextModel, RBLNQwen3_5TextModel, RBLNQwen3_5TextModelConfig, MIXED_TEXT_CONFIG),
+        (Qwen3_5MoeTextModel, RBLNQwen3_5MoeTextModel, RBLNQwen3_5MoeTextModelConfig, MOE_TEXT_CONFIG),
+    ],
+    ids=["dense", "moe"],
+)
+def test_prefill_only_text_model_snapshot_rows(hf_cls, rbln_cls, config_cls, text_config):
+    """The bare text backbone compiles only a prefill graph; K > 0 grows its state caches and adds state_src_idx."""
+    resolved = {}
+    for snapshot_slots in (0, SNAPSHOT_SLOTS):
+        torch.manual_seed(0)
+        hf_config = hf_cls.config_class(**text_config)
+        hf_model = rbln_cls._reconstruct_model_if_needed(hf_cls(hf_config).eval())
+        resolved[snapshot_slots] = rbln_cls.update_rbln_config(
+            preprocessors=None,
+            model=hf_model,
+            model_config=hf_config,
+            rbln_config=_rbln_config(config_cls, snapshot_slots),
+        )
+    k0, k2 = (_input_info_by_graph(resolved[k]) for k in (0, SNAPSHOT_SLOTS))
+    assert list(k0) == ["prefill"]
+    rows = BATCH_SIZE + SNAPSHOT_SLOTS
+    expected = [[n, [rows, *s[1:]] if _is_state(n) else s, d] for n, s, d in k0["prefill"]]
+    assert k2 == {"prefill": expected + [["state_src_idx", [], "int16"]]}
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # (5) The graphs handed to the compiler trace (torch.export, as rebel.compile_from_torch does first)
 # ---------------------------------------------------------------------------------------------------------------
 
-MOE_TEXT_CONFIG = {**MIXED_TEXT_CONFIG, **MOE_FIELDS}
 EXPORT_MODELS = {
     "qwen3_5_vl": lambda: (
         Qwen3_5ForConditionalGeneration,
