@@ -17,8 +17,11 @@ The K = 0 layout pinned below is the v0.12.0 one (the same as before this featur
 RBLN-CA25 and on RBLN-CR13, where `requires_batch_sort` is on and `prefill_chunk_size` defaults to 512).
 """
 
+import ast
 import contextlib
+import inspect
 import json
+import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +45,7 @@ from optimum.rbln import (
     RBLNQwen3_5MoeForConditionalGeneration,
     RBLNQwen3_5MoeForConditionalGenerationConfig,
 )
+from optimum.rbln.transformers.models.decoderonly.decoderonly_runtime_utils import RBLNRuntimeModel
 from optimum.rbln.transformers.models.qwen3_5 import qwen3_5_runtime_utils
 from optimum.rbln.transformers.models.qwen3_5.modeling_qwen3_5 import _qwen3_5_setup_hybrid_runtime
 from optimum.rbln.transformers.models.qwen3_5.qwen3_5_runtime_utils import plan_linear_state_windows
@@ -605,6 +609,46 @@ def test_runtime_rejects_restore_without_caller_block_tables():
     # Uncached prefills, with or without a capture, still run on the internal page table (generate()).
     prefill_with_internal_tables(300, 0, state_capture={PREFIX: S0})
     assert len(h.prefill_graph.calls) == 3
+
+
+STATE_ARGS = ("state_restore_row", "state_capture")
+
+
+def _function_body(fn):
+    body = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0].body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]  # docstring
+    return body
+
+
+def test_runtime_forward_keeps_the_base_dispatch():
+    """`RBLNQwen3_5RuntimeModel.forward` copies v0.12.0's `RBLNRuntimeModel.forward` only to thread the two state
+    arguments to `prefill_forward`. Pin the copy to the base, so an upstream change of the base dispatch fails here
+    instead of silently not reaching Qwen3.5."""
+    runtime = qwen3_5_runtime_utils.RBLNQwen3_5RuntimeModel
+    for name in ("forward", "prefill_forward"):
+        base_params = list(inspect.signature(getattr(RBLNRuntimeModel, name)).parameters.values())
+        params = list(inspect.signature(getattr(runtime, name)).parameters.values())
+        assert [p.name for p in params[-len(STATE_ARGS) :]] == list(STATE_ARGS), name
+        assert params[: -len(STATE_ARGS)] == base_params, name
+    decode_params = [inspect.signature(cls.decode_forward).parameters for cls in (runtime, RBLNRuntimeModel)]
+    assert decode_params[0] == decode_params[1]  # the forward below calls both with the base arguments
+
+    # The body is the base body plus a leading decode-phase guard and the state keywords of the prefill call.
+    guard, *body = _function_body(runtime.forward)
+    assert isinstance(guard, ast.If) and isinstance(guard.body[0], ast.Raise)
+    prefill_calls = [
+        node
+        for statement in body
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "prefill_forward"
+    ]
+    assert len(prefill_calls) == 1
+    call = prefill_calls[0]
+    assert [k.arg for k in call.keywords[-len(STATE_ARGS) :]] == list(STATE_ARGS)
+    assert all(isinstance(k.value, ast.Name) and k.value.id == k.arg for k in call.keywords[-len(STATE_ARGS) :])
+    call.keywords = call.keywords[: -len(STATE_ARGS)]
+    assert ast.dump(ast.Module(body, [])) == ast.dump(ast.Module(_function_body(RBLNRuntimeModel.forward), []))
 
 
 def test_runtime_rejects_state_arguments_on_decode():

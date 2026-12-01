@@ -198,6 +198,9 @@ class RBLNQwen3_5RuntimeModel(RBLNRuntimeModel):
     ):
         """Same dispatch as `RBLNRuntimeModel.forward`, plus the prefill-only linear-state snapshot arguments.
 
+        The body is the base one with a decode-phase guard and the two arguments threaded to `prefill_forward`;
+        `test_runtime_forward_keeps_the_base_dispatch` fails when the base dispatch changes, so the copy is re-synced.
+
         Args:
             state_restore_row (int | None): Snapshot row (`batch_size + s`) that holds the GatedDeltaNet state
                 after exactly `cache_position[0, 0]` tokens. Required when the prefill starts after a cached
@@ -233,20 +236,21 @@ class RBLNQwen3_5RuntimeModel(RBLNRuntimeModel):
                 local_block_tables=local_block_tables,
                 lora_int_ids=lora_int_ids,
             )
-        return self.prefill_forward(
-            inputs,
-            cache_position,
-            attention_mask,
-            batch_idx,
-            block_tables,
-            is_external_block_tables=is_external_block_tables,
-            position_embed=position_embed,
-            token_type_ids=token_type_ids,
-            local_block_tables=local_block_tables,
-            lora_int_ids=lora_int_ids,
-            state_restore_row=state_restore_row,
-            state_capture=state_capture,
-        )
+        else:
+            return self.prefill_forward(
+                inputs,
+                cache_position,
+                attention_mask,
+                batch_idx,
+                block_tables,
+                is_external_block_tables=is_external_block_tables,
+                position_embed=position_embed,
+                token_type_ids=token_type_ids,
+                local_block_tables=local_block_tables,
+                lora_int_ids=lora_int_ids,
+                state_restore_row=state_restore_row,
+                state_capture=state_capture,
+            )
 
     def _run(self, named_inputs: dict):
         """Order inputs by the runtime's own signature and invoke; return (logits, hidden_states).
