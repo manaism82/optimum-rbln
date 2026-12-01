@@ -584,6 +584,29 @@ def test_runtime_rejects_cached_prefix_without_restore_row():
     assert h.prefill_graph.calls == []
 
 
+def test_runtime_rejects_restore_without_caller_block_tables():
+    """A restore brings back only the GatedDeltaNet state; the cached prefix's full-attention KV must come from the
+    caller's block table. The internal page table would point the prefix at an unrelated free block."""
+    h = _harness()
+
+    def prefill_with_internal_tables(length, start, **state_kwargs):
+        return h.prefill_decoder(
+            inputs_embeds=h.tokens(length, seed=0),
+            cache_position=torch.arange(start, start + length, dtype=torch.int32).unsqueeze(0),
+            batch_idx=B,
+            position_embed=torch.zeros(2, 1, 1, length, h.rotary_ndims, dtype=h.dtype),
+            **state_kwargs,
+        )
+
+    with pytest.raises(ValueError, match="block_tables"):
+        prefill_with_internal_tables(100, PREFIX, state_restore_row=S0)
+    assert h.prefill_graph.calls == []
+
+    # Uncached prefills, with or without a capture, still run on the internal page table (generate()).
+    prefill_with_internal_tables(300, 0, state_capture={PREFIX: S0})
+    assert len(h.prefill_graph.calls) == 3
+
+
 def test_runtime_rejects_state_arguments_on_decode():
     h = _harness()
     with pytest.raises(ValueError, match="only apply to prefill"):

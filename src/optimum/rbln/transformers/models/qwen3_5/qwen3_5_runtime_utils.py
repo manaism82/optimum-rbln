@@ -201,7 +201,8 @@ class RBLNQwen3_5RuntimeModel(RBLNRuntimeModel):
         Args:
             state_restore_row (int | None): Snapshot row (`batch_size + s`) that holds the GatedDeltaNet state
                 after exactly `cache_position[0, 0]` tokens. Required when the prefill starts after a cached
-                prefix; the first window resumes from it.
+                prefix; the first window resumes from it. Such a prefill also needs caller-provided
+                `block_tables` that map the cached prefix's full-attention KV blocks.
             state_capture (dict[int, int] | None): `{boundary: snapshot_row}`. The window that ends at absolute
                 position `boundary` writes its state to `snapshot_row` instead of `batch_idx`.
         """
@@ -317,6 +318,14 @@ class RBLNQwen3_5RuntimeModel(RBLNRuntimeModel):
             state_restore_row=state_restore_row,
             state_capture=state_capture,
         )
+        # The snapshot row restores only the GatedDeltaNet state. The full-attention KV of the cached prefix must be
+        # mapped by the caller's block table: the internal page table frees this row's blocks and allocates only
+        # [P, end], so the prefix entries would point at an unrelated free block and the logits would be wrong.
+        if prefix_cached_len > 0 and not is_external_block_tables:
+            raise ValueError(
+                f"Prefill starts at cache position {prefix_cached_len} (a cached prefix), which needs caller-provided "
+                "block_tables that map the cached prefix KV blocks; the internal page table cannot share them."
+            )
         if self.rbln_config.use_attention_mask and prefix_cached_len > 0:
             chunked_attention_mask[:, :, :, :prefix_cached_len] = 1
         logits = None
