@@ -124,7 +124,10 @@ def plan_linear_state_windows(
 
 
 class RBLNQwen3_5RuntimeModel(RBLNRuntimeModel):
-    """Runtime for the hybrid Qwen3.5 text backbone (batch_size == 1 for now).
+    """Runtime for the hybrid Qwen3.5 text backbone.
+
+    A prefill call runs one request (batch 1, state row ``batch_idx``) window by window; a decode call runs
+    all ``batch_size`` rows.
 
     ``full_attention`` layers use the on-device paged KV cache (handled by the base runtime, whose
     buffers are static and never passed at call time). The ``linear_attention`` (GatedDeltaNet) layers
@@ -136,11 +139,12 @@ class RBLNQwen3_5RuntimeModel(RBLNRuntimeModel):
 
         prefill window 0 -> ... -> prefill window N -> decode step 0 -> decode step 1 -> ...
 
-    The runtime's only linear-state job is to inject two 0/1 control masks per call — ``conv_state_mask``
-    and ``recurrent_state_mask`` — which the GatedDeltaNet multiplies into the state it reads: ZEROS on
-    prefill window 0 (fresh sequence, so the stale static cache is discarded) and ONES afterwards (carry
-    whatever the previous window/step wrote). ``_run`` maps the named inputs onto the runtime's own
-    input order via ``_index_to_input_name``.
+    For the linear states, the runtime injects two 0/1 control masks per prefill window —
+    ``conv_state_mask`` and ``recurrent_state_mask`` — which the GatedDeltaNet multiplies into the state it
+    reads: ZEROS on the first window of a fresh sequence (the stale static cache is discarded) and ONES whenever
+    the window carries a state (every later window, and the first window of a prefill restored from a prefix
+    snapshot row). Decode steps always carry what the previous window or step wrote. ``_run`` maps the named
+    inputs onto the runtime's own input order via ``_index_to_input_name``.
 
     Hybrid prefix caching (``linear_state_snapshot_slots`` K > 0): the state caches have K extra snapshot
     rows after the ``batch_size`` live rows, and each prefill window gets the row it reads

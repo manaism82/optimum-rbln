@@ -27,7 +27,7 @@ class RBLNQwen3_5MoeForCausalLMConfig(RBLNQwen3_5ForCausalLMConfig):
 
     Qwen3.5-MoE (Qwen3.5-35B-A3B, Qwen3.6-35B-A3B) is the hybrid Qwen3.5 decoder with a sparse MoE MLP in
     every layer. The MoE layers take no option of their own, so this is `RBLNQwen3_5ForCausalLMConfig`
-    (`gdn_chunk_size`, `linear_attention_layers`) under the MoE class name.
+    (`gdn_chunk_size`, `linear_attention_layers`, `linear_state_snapshot_slots`) under the MoE class name.
 
     Example usage:
     ```python

@@ -100,7 +100,7 @@ class RBLNQwen3_5TextModelConfig(RBLNDecoderOnlyModelConfig):
     Configuration class for the bare RBLN Qwen3.5 text backbone (no LM head, text-only).
 
     Linear-attention layers are read from the HF `config.layer_types`; see
-    `RBLNQwen3_5ForCausalLMConfig` for `gdn_chunk_size`.
+    `RBLNQwen3_5ForCausalLMConfig` for `gdn_chunk_size` and `linear_state_snapshot_slots`.
     """
 
     def __init__(
@@ -211,9 +211,9 @@ class RBLNQwen3_5ModelConfig(RBLNDecoderOnlyModelConfig):
 
     Qwen3.5 is natively vision-language, so this is the multimodal model config. Independent of the
     Qwen3-VL config (inherits `RBLNDecoderOnlyModelConfig` directly), carrying its own `visual`
-    submodule handling plus the Qwen3.5-specific `gdn_chunk_size`. Which layers are linear is read
-    from the HF `config.text_config.layer_types`. The vision encoder output is injected into
-    `inputs_embeds` (`use_inputs_embeds=True`).
+    submodule handling plus the Qwen3.5-specific `gdn_chunk_size` and `linear_state_snapshot_slots`.
+    Which layers are linear is read from the HF `config.text_config.layer_types`. The vision encoder
+    output is injected into `inputs_embeds` (`use_inputs_embeds=True`).
     """
 
     submodules = ["visual"]
@@ -276,7 +276,7 @@ class RBLNQwen3_5ForConditionalGenerationConfig(RBLNDecoderOnlyModelForCausalLMC
 
     Independent of the Qwen3-VL config: inherits `RBLNDecoderOnlyModelForCausalLMConfig` directly
     (like the Qwen3-VL config does), carrying its own `visual` submodule handling plus the
-    Qwen3.5-specific `gdn_chunk_size`.
+    Qwen3.5-specific `gdn_chunk_size` and `linear_state_snapshot_slots`.
 
     Example usage:
     ```python

@@ -327,8 +327,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         k_1 = self.conv_kernel_size - 1
         prefill = "prefill" in self._phase and valid_mask is not None
 
-        # PREFILL window 0 starts from zero carried state: the runtime feeds a zeros mask for window 0 and a
-        # ones mask afterward (same shape as the states -> plain elementwise multiply). Decode always carries.
+        # PREFILL: the runtime feeds a zeros mask on the first window of a fresh sequence and a ones mask whenever
+        # the window carries a state (later windows, or a restored prefix snapshot); same shape as the states ->
+        # plain elementwise multiply. Decode always carries.
         if prefill:
             if conv_state_mask is not None:
                 conv_state = conv_state * conv_state_mask
