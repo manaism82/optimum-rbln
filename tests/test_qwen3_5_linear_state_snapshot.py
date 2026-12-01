@@ -7,7 +7,8 @@ optimum-rbln would hand to the compiler (Qwen3_5_LanguageModelWrapper -> Qwen3_5
 (`RBLNQwen3_5RuntimeModel`, built by `_qwen3_5_setup_hybrid_runtime`) is the real one, so these tests cover the
 per-window schedule, the graph input order, the read/write row split and the decode slice together.
 
-The numeric harness model has linear-attention layers only: the full-attention custom ops have no numeric CPU
+The numeric harness runs on RBLN-CA25 at `prefill_chunk_size` 128 and on RBLN-CR13 at its resolved default of 512.
+Its model has linear-attention layers only: the full-attention custom ops have no numeric CPU
 implementation, and the cached-prefix KV is handled outside optimum-rbln. The input_info and torch.export checks use
 a hybrid (linear + full attention) model. The Qwen3.5-MoE classes (`RBLNQwen3_5Moe*`, whose configs subclass the
 Qwen3.5 ones and whose wrappers subclass the Qwen3.5 wrappers) run the same harness with sparse MoE MLPs, executed by
@@ -194,8 +195,12 @@ HARNESS_FAMILIES = {
 }
 
 
+# prefill_chunk_size per pinned NPU: None lets the NPU default resolve (512 on RBLN-CR13, with requires_batch_sort).
+NPU_PREFILL_CHUNK = {"RBLN-CA25": CHUNK, "RBLN-CR13": None}
+
+
 class _Qwen3_5CpuHarness:
-    def __init__(self, dtype, snapshot_slots, gdn_chunk_size, output_hidden_states, family="dense"):
+    def __init__(self, dtype, snapshot_slots, gdn_chunk_size, output_hidden_states, family="dense", npu="RBLN-CA25"):
         torch.manual_seed(0)
         self.dtype = dtype
         hf_config_cls, hf_cls, text_extra, cls, config_cls = HARNESS_FAMILIES[family]
@@ -219,12 +224,15 @@ class _Qwen3_5CpuHarness:
             gdn_chunk_size=gdn_chunk_size,
             dtype=str(dtype).removeprefix("torch."),
             output_hidden_states=output_hidden_states,
+            npu=npu,
+            prefill_chunk_size=NPU_PREFILL_CHUNK[npu],
         )
         hf_model = cls._reconstruct_model_if_needed(hf_model)
         self.rbln_config = cls.update_rbln_config(
             preprocessors=None, model=hf_model, model_config=hf_config, rbln_config=rbln_config
         )
         self.wrapped = cls._wrap_model_if_needed(hf_model, self.rbln_config)
+        self.chunk = self.rbln_config.prefill_chunk_size
         prefill_cfg, decode_cfg = self.rbln_config.compile_cfgs
         self.prefill_info, self.decode_info = prefill_cfg.input_info, decode_cfg.input_info
         self.state_names = [n for n, _, _ in self.prefill_info if _is_state(n)]
@@ -298,10 +306,11 @@ def _harness(
     gdn_chunk_size=CHUNK,
     output_hidden_states=False,
     family="dense",
+    npu="RBLN-CA25",
 ):
-    key = (dtype, snapshot_slots, gdn_chunk_size, output_hidden_states, family)
+    key = (dtype, snapshot_slots, gdn_chunk_size, output_hidden_states, family, npu)
     if key not in _HARNESSES:
-        _HARNESSES[key] = _Qwen3_5CpuHarness(dtype, snapshot_slots, gdn_chunk_size, output_hidden_states, family)
+        _HARNESSES[key] = _Qwen3_5CpuHarness(dtype, snapshot_slots, gdn_chunk_size, output_hidden_states, family, npu)
     h = _HARNESSES[key]
     h.reset_states()
     h.prefill_graph.calls.clear()
@@ -339,11 +348,11 @@ CAPTURE_RESTORE_CASES = [
 ]
 
 
-@pytest.mark.parametrize("family, dtype, gdn_chunk_size, suffix_len", CAPTURE_RESTORE_CASES)
-def test_capture_and_restore_are_bit_exact(family, dtype, gdn_chunk_size, suffix_len):
-    """Prompt lengths b + 1 .. b + 300 around window boundaries (b = 256 is the cached prefix)."""
-    h = _harness(dtype, gdn_chunk_size=gdn_chunk_size, output_hidden_states=True, family=family)
-    prefix = h.tokens(PREFIX, seed=1)
+def _check_capture_and_restore(h, prefix_len, suffix_len):
+    """Capture the state after `prefix_len` tokens of one request, restore it into another request that shares the
+    prefix, and compare everything bitwise with uninterrupted prefills (and one decode step)."""
+    chunk = h.chunk
+    prefix = h.tokens(prefix_len, seed=1)
     x = torch.cat([prefix, h.tokens(200, seed=2)], dim=1)  # request that captures the prefix
     y = torch.cat([prefix, h.tokens(suffix_len, seed=3)], dim=1)  # request that hits it
     y_len = y.shape[1]
@@ -360,19 +369,20 @@ def test_capture_and_restore_are_bit_exact(family, dtype, gdn_chunk_size, suffix
     state_y_ref = h.snapshot(LIVE_Y)
     decode_y_ref = h.decode(steps, [x.shape[1], y_len])[LIVE_Y]
     state_y_decoded_ref = h.snapshot(LIVE_Y)
-    if y_len > PREFIX + CHUNK:
+    if y_len > prefix_len + chunk:
         h.reset_states()
-        h.prefill(y[:, : PREFIX + CHUNK], LIVE_Y)
+        h.prefill(y[:, : prefix_len + chunk], LIVE_Y)
         state_y_boundary_ref = h.snapshot(LIVE_Y)
 
     # Capture: the window ending at the boundary writes the snapshot row; the request's own outputs are unchanged.
     h.reset_states()
-    _assert_same_outputs(h.prefill(x, LIVE_X, state_capture={PREFIX: SNAP_A}), x_ref)
+    _assert_same_outputs(h.prefill(x, LIVE_X, state_capture={prefix_len: SNAP_A}), x_ref)
     assert _rows_equal(h.snapshot(LIVE_X), state_x_ref)
     assert _rows_equal(h.snapshot(SNAP_A), state_prefix_ref)
 
     # Restore: the second request feeds only its suffix and resumes from the snapshot row.
-    _assert_same_outputs(h.prefill(y[:, PREFIX:], LIVE_Y, start=PREFIX, state_restore_row=SNAP_A), y_ref, PREFIX)
+    restored = h.prefill(y[:, prefix_len:], LIVE_Y, start=prefix_len, state_restore_row=SNAP_A)
+    _assert_same_outputs(restored, y_ref, prefix_len)
     assert _rows_equal(h.snapshot(LIVE_Y), state_y_ref)
     assert _rows_equal(h.snapshot(SNAP_A), state_prefix_ref)  # a restore only reads the snapshot
 
@@ -382,17 +392,49 @@ def test_capture_and_restore_are_bit_exact(family, dtype, gdn_chunk_size, suffix
     assert _rows_equal(h.snapshot(SNAP_A), state_prefix_ref)
 
     # Restore + capture: resume from one snapshot and capture a longer boundary of the same request.
-    if y_len > PREFIX + CHUNK:
+    if y_len > prefix_len + chunk:
         h.reset_states()
         for name in h.state_names:
             h.states[name][SNAP_A] = state_prefix_ref[name]
         out = h.prefill(
-            y[:, PREFIX:], LIVE_Y, start=PREFIX, state_restore_row=SNAP_A, state_capture={PREFIX + CHUNK: SNAP_B}
+            y[:, prefix_len:],
+            LIVE_Y,
+            start=prefix_len,
+            state_restore_row=SNAP_A,
+            state_capture={prefix_len + chunk: SNAP_B},
         )
-        _assert_same_outputs(out, y_ref, PREFIX)
+        _assert_same_outputs(out, y_ref, prefix_len)
         assert _rows_equal(h.snapshot(LIVE_Y), state_y_ref)
         assert _rows_equal(h.snapshot(SNAP_B), state_y_boundary_ref)
         assert _rows_equal(h.snapshot(SNAP_A), state_prefix_ref)
+
+
+@pytest.mark.parametrize("family, dtype, gdn_chunk_size, suffix_len", CAPTURE_RESTORE_CASES)
+def test_capture_and_restore_are_bit_exact(family, dtype, gdn_chunk_size, suffix_len):
+    """Prompt lengths b + 1 .. b + 300 around window boundaries (b = 256 is the cached prefix)."""
+    h = _harness(dtype, gdn_chunk_size=gdn_chunk_size, output_hidden_states=True, family=family)
+    _check_capture_and_restore(h, PREFIX, suffix_len)
+
+
+CR13_CAPTURE_RESTORE_CASES = (
+    [
+        pytest.param("dense", torch.float32, prefix_len, suffix_len, id=f"dense-fp32-b{prefix_len}-{suffix_len}")
+        for prefix_len in (512, 1024)
+        for suffix_len in (1, 511, 512, 513, 700)
+    ]
+    + [pytest.param(family, torch.bfloat16, 1024, 513, id=f"{family}-bf16-b1024-513") for family in HARNESS_FAMILIES]
+    + [pytest.param("moe", torch.float32, 512, 700, id="moe-fp32-b512-700")]
+)
+
+
+@pytest.mark.parametrize("family, dtype, prefix_len, suffix_len", CR13_CAPTURE_RESTORE_CASES)
+def test_capture_and_restore_are_bit_exact_on_cr13(family, dtype, prefix_len, suffix_len):
+    """RBLN-CR13 defaults: `prefill_chunk_size` resolves to 512 (with `requires_batch_sort`), so cached boundaries
+    are multiples of 512 and each window spans four 128-token GatedDeltaNet sub-chunks."""
+    h = _harness(dtype, output_hidden_states=True, family=family, npu="RBLN-CR13")
+    assert h.rbln_config.requires_batch_sort is True
+    assert (h.chunk, h.rbln_config.gdn_chunk_size) == (512, 128)
+    _check_capture_and_restore(h, prefix_len, suffix_len)
 
 
 @pytest.mark.parametrize("family", list(HARNESS_FAMILIES))
