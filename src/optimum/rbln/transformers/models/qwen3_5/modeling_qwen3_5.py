@@ -360,6 +360,13 @@ class RBLNQwen3_5VisionModel(RBLNModel):
 
         artifacts = torch.load(self.model_save_dir / self.subfolder / "torch_artifacts.pth", weights_only=False)
         self.patch_embed.load_state_dict(artifacts["patch_embed"])
+        # The patch embedding (a Conv3d with kernel == stride) runs on the host in fp32 for every image. With its
+        # weight in channels_last_3d, oneDNN takes a faster kernel (about 1.35x on 8 threads) whose output is
+        # bit-identical to the contiguous weight's (checked with torch 2.13 on an AMD EPYC 9355 host; run
+        # tests/test_qwen3_5_vision_patch_embed.py on a new host CPU or torch version). An
+        # equivalent F.linear is faster still but not bit-identical: its flipped bf16 roundings grow through the
+        # encoder and change the generated text.
+        self.patch_embed.to(memory_format=torch.channels_last_3d)
         self.pos_embed.load_state_dict(artifacts["pos_embed"])
 
     @classmethod
