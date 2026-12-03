@@ -143,13 +143,14 @@ def test_cached_tensor_is_not_returned_to_the_caller():
         assert torch.equal(model.fast_pos_embed_interpolate(grid_thw), _reference(model, grid_thw))
 
 
-def _loaded_vision(tmp_path, model_cls, config_cls, **config_kwargs):
+def _loaded_vision(tmp_path, model_cls, config_cls, vision_config=VISION_CONFIG, dtype=torch.float32, **config_kwargs):
     """The real vision model as loading a compiled directory builds it, minus the NPU runtime (`models=[None]`):
-    `__init__` -> `__post_init__` loads `visual/torch_artifacts.pth` and creates the position-embedding cache."""
+    `__init__` -> `__post_init__` loads `visual/torch_artifacts.pth` and creates the position-embedding cache.
+    The compile dtype is the HF model's (`update_rbln_config`), so the HF model is built in `dtype`."""
     hf_cls = model_cls._vision_model_class
-    hf_config = hf_cls.config_class(**VISION_CONFIG)
+    hf_config = hf_cls.config_class(**vision_config)
     torch.manual_seed(0)
-    hf_model = hf_cls(hf_config).eval()
+    hf_model = hf_cls(hf_config).to(dtype).eval()
     rbln_config = model_cls.update_rbln_config(
         preprocessors=None,
         model=hf_model,

@@ -360,13 +360,15 @@ class RBLNQwen3_5VisionModel(RBLNModel):
 
         artifacts = torch.load(self.model_save_dir / self.subfolder / "torch_artifacts.pth", weights_only=False)
         self.patch_embed.load_state_dict(artifacts["patch_embed"])
-        # The patch embedding (a Conv3d with kernel == stride) runs on the host in fp32 for every image. With its
-        # weight in channels_last_3d, oneDNN takes a faster kernel (about 1.35x on 8 threads) whose output is
-        # bit-identical to the contiguous weight's (checked with torch 2.13 on an AMD EPYC 9355 host; run
-        # tests/test_qwen3_5_vision_patch_embed.py on a new host CPU or torch version). An
-        # equivalent F.linear is faster still but not bit-identical: its flipped bf16 roundings grow through the
-        # encoder and change the generated text.
-        self.patch_embed.to(memory_format=torch.channels_last_3d)
+        # `embed_patches` computes the patch embedding (a Conv3d with kernel == stride) as one linear in the compile
+        # dtype, like vLLM's Conv3dLayer: the weight flattened to [hidden, C * T * P * P] in the order the image
+        # processor flattens each patch. `patch_embed` stays only to load the artifacts (they are saved from the HF
+        # model's patch_embed). The output bits are the same at any thread count and for any batch of images (checked
+        # with torch 2.13 on an AMD EPYC 9355 host; rerun tests/test_qwen3_5_vision_patch_embed.py on a new host CPU
+        # or torch version).
+        proj = self.patch_embed.proj
+        self.patch_embed_weight = proj.weight.detach().reshape(proj.out_channels, -1).to(self.rbln_config.dtype)
+        self.patch_embed_bias = proj.bias.detach().to(self.rbln_config.dtype)
         self.pos_embed.load_state_dict(artifacts["pos_embed"])
 
     @classmethod
@@ -423,6 +425,20 @@ class RBLNQwen3_5VisionModel(RBLNModel):
         rbln_config.set_compile_cfgs([rbln_compile_config])
 
         return rbln_config
+
+    def embed_patches(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Embed the flattened patches `pixel_values` ([N, C * T * P * P], one row per patch of an image or video
+        frame pair) to [N, hidden] in the compile dtype.
+
+        The pixels are cast to the compile dtype first and multiplied in it. For bf16 (fp32 accumulation, one
+        rounding of each output) this is the computation vLLM runs on GPU and the precision of an fp32 Conv3d on bf16
+        pixels; on the host CPU it is about 9x faster than that Conv3d. Its summation order differs, so about 0.02%
+        of the outputs differ from the Conv3d's (almost all by one bf16 step; more only for outputs near zero), and
+        the encoder carries them into the generated text. With a bf16 compile dtype, fp32 pixels (e.g. straight from
+        the HF image processor) are rounded to bf16 first, as in HF's bf16 model.
+        """
+        hidden_states = pixel_values.to(self.patch_embed_weight.dtype).reshape(-1, self.patch_embed_weight.shape[1])
+        return torch.nn.functional.linear(hidden_states, self.patch_embed_weight, self.patch_embed_bias)
 
     def rot_pos_emb(self, grid_thw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         pos_ids = qwen_vit_rot_pos_ids(grid_thw, self.spatial_merge_size)
@@ -498,7 +514,7 @@ class RBLNQwen3_5VisionModel(RBLNModel):
         return hidden_states, position_embeddings, attn_mask, valid_len
 
     def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.patch_embed(hidden_states).to(self.rbln_config.dtype)
+        hidden_states = self.embed_patches(hidden_states)
         pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
         hidden_states = hidden_states + pos_embeds.to(hidden_states.dtype)
 
