@@ -97,19 +97,26 @@ def test_forward_feeds_the_linear_patches_plus_position_embeddings(tmp_path, mod
 
 
 @pytest.mark.parametrize("model_cls, config_cls", MODEL_AND_CONFIG)
-@pytest.mark.parametrize("num_patches", [4224, 8160, 28160], ids=["1408x768", "1920x1088", "8x1280x704"])
-def test_served_size_patch_embedding_is_deterministic(tmp_path, threads, model_cls, config_cls, num_patches):
-    """The served encoder's sizes (hidden 1152, 16px patches, 2 frames; one image, and eight 720p frames embedded in
-    one call as a request does), with bf16 pixels as RBLN-CR13 serving passes them: the same bits as the reference at
-    1 and 8 threads and on a repeated call, and a 720p frame (3520 patches) embedded alone gives the same bits as
-    inside the larger call."""
+@pytest.mark.parametrize(
+    "num_images, patches_per_image",
+    [(1, 4224), (1, 8160), (8, 3520), (10, 8160)],
+    ids=["1408x768", "1920x1088", "8x1280x704", "10x1920x1088"],
+)
+def test_served_size_patch_embedding_is_deterministic(
+    tmp_path, threads, model_cls, config_cls, num_images, patches_per_image
+):
+    """The served encoder's sizes (hidden 1152, 16px patches, 2 frames; one image, and the images of a request
+    embedded in one call), with bf16 pixels as RBLN-CR13 serving passes them: the same bits as the reference at 1 and
+    8 threads and on a repeated call, and every image embedded alone gives the same bits as inside the request's
+    call, so the images of a request can be embedded one at a time."""
     model, hf_model = _loaded_vision(
         tmp_path, model_cls, config_cls, vision_config={**VISION_CONFIG, "hidden_size": 1152}, dtype=torch.bfloat16
     )
-    pixels = _pixels(num_patches, VISION_CONFIG, seed=1).to(torch.bfloat16)
+    pixels = _pixels(num_images * patches_per_image, VISION_CONFIG, seed=1).to(torch.bfloat16)
     with torch.no_grad():
         reference = _reference(hf_model, pixels, torch.bfloat16)
         for num_threads in (1, 8, 8):
             threads(num_threads)
             assert torch.equal(model.embed_patches(pixels), reference)
-            assert torch.equal(model.embed_patches(pixels[-3520:]), reference[-3520:])
+            for image in torch.arange(len(pixels)).split(patches_per_image):
+                assert torch.equal(model.embed_patches(pixels[image]), reference[image])
