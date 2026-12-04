@@ -45,16 +45,23 @@ VISION_MODEL_CLASSES = [RBLNQwen3_5VisionModel, RBLNQwen3_5MoeVisionModel]
 VISION_CONFIG_CLASSES = [RBLNQwen3_5VisionModelConfig, RBLNQwen3_5MoeVisionModelConfig]
 
 
-def _vision(cache_size, model_cls=RBLNQwen3_5VisionModel, num_grid_per_side=NUM_GRID_PER_SIDE, hidden=HIDDEN):
+def _vision(
+    cache_size,
+    model_cls=RBLNQwen3_5VisionModel,
+    num_grid_per_side=NUM_GRID_PER_SIDE,
+    hidden=HIDDEN,
+    dtype=torch.float32,
+):
+    """Stand-in with the attributes `fast_pos_embed_interpolate` reads; `dtype` is the compile dtype."""
     torch.manual_seed(0)
     model = types.SimpleNamespace(
-        rbln_config=types.SimpleNamespace(pos_embed_cache_size=cache_size),
+        rbln_config=types.SimpleNamespace(pos_embed_cache_size=cache_size, dtype=dtype),
         pos_embed=torch.nn.Embedding(num_grid_per_side**2, hidden),
         num_grid_per_side=num_grid_per_side,
         spatial_merge_size=MERGE,
         _pos_embed_cache=OrderedDict(),
     )
-    for name in ("fast_pos_embed_interpolate", "_interpolate_pos_embed"):
+    for name in ("fast_pos_embed_interpolate", "_frame_pos_embed", "_interpolate_pos_embed"):
         setattr(model, name, types.MethodType(getattr(model_cls, name), model))
     return model
 
@@ -184,6 +191,23 @@ def test_loaded_model_honours_the_cache_size(tmp_path, model_cls, config_cls, co
             grid_thw = torch.tensor(grid)
             assert torch.equal(model.fast_pos_embed_interpolate(grid_thw), _reference(model, grid_thw))
     assert list(model._pos_embed_cache) == cached_sizes
+
+
+@pytest.mark.parametrize("model_cls, config_cls", list(zip(VISION_MODEL_CLASSES, VISION_CONFIG_CLASSES, strict=True)))
+def test_loaded_bf16_model_caches_in_the_compile_dtype(tmp_path, model_cls, config_cls):
+    """The position table stays fp32 and each size is interpolated in fp32 as before; the cache keeps that result
+    rounded once to the compile dtype, the value `forward` adds to the bf16 patch embedding."""
+    model, _ = _loaded_vision(tmp_path, model_cls, config_cls, dtype=torch.bfloat16)
+    assert model.pos_embed.weight.dtype == torch.float32
+    with torch.no_grad():
+        for _ in range(2):  # the second pass is served from the cache
+            for grid in ([[1, 4, 4]], [[2, 6, 4], [1, 4, 4]]):
+                grid_thw = torch.tensor(grid)
+                out = model.fast_pos_embed_interpolate(grid_thw)
+                assert out.dtype == torch.bfloat16
+                assert torch.equal(out, _reference(model, grid_thw).to(torch.bfloat16))
+    assert set(model._pos_embed_cache) == {(4, 4), (6, 4)}
+    assert all(v.dtype == torch.bfloat16 for v in model._pos_embed_cache.values())
 
 
 @pytest.mark.parametrize("config_cls", VISION_CONFIG_CLASSES)

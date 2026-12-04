@@ -367,7 +367,7 @@ class RBLNQwen3_5VisionModel(RBLNModel):
             self.pos_embed = torch.nn.Embedding(config.num_position_embeddings, config.hidden_size)
 
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
-        # (h, w) -> interpolated position embeddings of one frame, least recently used first
+        # (h, w) -> interpolated position embeddings of one frame in the compile dtype, least recently used first
         self._pos_embed_cache: OrderedDict[tuple[int, int], torch.Tensor] = OrderedDict()
         # bucket (max_seq_len) -> the encoder input tensors every image of that bucket is copied into
         self._bucket_inputs: dict[int, _VisionBucketInputs] = {}
@@ -461,31 +461,41 @@ class RBLNQwen3_5VisionModel(RBLNModel):
         return cos, sin
 
     def fast_pos_embed_interpolate(self, grid_thw: torch.Tensor) -> torch.Tensor:
-        """Position embeddings of every image / video frame in `grid_thw`, in spatial-merge order.
+        """Position embeddings of every image / video frame in `grid_thw`, in spatial-merge order and the compile dtype.
 
         One frame's embeddings depend only on its (h, w) patch grid (the position table is fixed once loaded), and
-        the frames of a video share them. Each (h, w) is therefore interpolated once, kept in a least-recently-used
-        cache of up to `rbln_config.pos_embed_cache_size` sizes, and repeated `t` times. A frame is interpolated
-        exactly as before, with `get_vision_interpolation_indices_and_weights` on a single-frame grid; that
-        computation is per patch, so the result is bit-identical to interpolating the whole `grid_thw` at once.
+        the frames of a video share them (`_frame_pos_embed`). `forward` adds them frame by frame instead of building
+        this concatenation; the values are the same.
         """
-        cache_size = self.rbln_config.pos_embed_cache_size
         outputs = []
-        for i, (t, h, w) in enumerate(grid_thw.tolist()):
-            pos_embed = self._pos_embed_cache.get((h, w))
-            if pos_embed is None:
-                frame_grid_thw = grid_thw[i : i + 1].clone()
-                frame_grid_thw[:, 0] = 1
-                pos_embed = self._interpolate_pos_embed(frame_grid_thw)
-                if cache_size > 0:
-                    self._pos_embed_cache[(h, w)] = pos_embed
-                    if len(self._pos_embed_cache) > cache_size:
-                        self._pos_embed_cache.popitem(last=False)
-            else:
-                self._pos_embed_cache.move_to_end((h, w))
+        for i, (t, _, _) in enumerate(grid_thw.tolist()):
+            pos_embed = self._frame_pos_embed(grid_thw, i)
             outputs.append(pos_embed.repeat(t, 1) if t > 1 else pos_embed)
         # torch.cat always copies, so the caller never gets (and cannot modify) a cached tensor.
         return torch.cat(outputs)
+
+    def _frame_pos_embed(self, grid_thw: torch.Tensor, i: int) -> torch.Tensor:
+        """Position embeddings of one frame of image / video `i` in `grid_thw`, in the compile dtype.
+
+        Each (h, w) is interpolated once, exactly as before (in fp32, with `get_vision_interpolation_indices_and_weights`
+        on a single-frame grid; that computation is per patch, so the result is bit-identical to interpolating the
+        whole `grid_thw` at once), rounded once to the compile dtype and kept in a least-recently-used cache of up to
+        `rbln_config.pos_embed_cache_size` sizes. The returned tensor may be the cached one: read it, do not modify it.
+        """
+        _, h, w = grid_thw[i].tolist()
+        cache_size = self.rbln_config.pos_embed_cache_size
+        pos_embed = self._pos_embed_cache.get((h, w))
+        if pos_embed is None:
+            frame_grid_thw = grid_thw[i : i + 1].clone()
+            frame_grid_thw[:, 0] = 1
+            pos_embed = self._interpolate_pos_embed(frame_grid_thw).to(self.rbln_config.dtype)
+            if cache_size > 0:
+                self._pos_embed_cache[(h, w)] = pos_embed
+                if len(self._pos_embed_cache) > cache_size:
+                    self._pos_embed_cache.popitem(last=False)
+        else:
+            self._pos_embed_cache.move_to_end((h, w))
+        return pos_embed
 
     def _interpolate_pos_embed(self, grid_thw: torch.Tensor) -> torch.Tensor:
         """Bilinearly interpolate the position table to the patch grids of `grid_thw` (spatial-merge order)."""
@@ -543,8 +553,14 @@ class RBLNQwen3_5VisionModel(RBLNModel):
 
     def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         hidden_states = self.embed_patches(hidden_states)
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-        hidden_states = hidden_states + pos_embeds.to(hidden_states.dtype)
+        # Add each frame's cached position embeddings in place: the same compile-dtype addition as adding the
+        # concatenated embeddings (`fast_pos_embed_interpolate`), without building that concatenation.
+        frame_start = 0
+        for i, (t, h, w) in enumerate(grid_thw.tolist()):
+            pos_embed = self._frame_pos_embed(grid_thw, i)
+            for _ in range(t):
+                hidden_states[frame_start : frame_start + h * w].add_(pos_embed)
+                frame_start += h * w
 
         cos, sin = self.rot_pos_emb(grid_thw)
         seq_len = hidden_states.shape[0]
