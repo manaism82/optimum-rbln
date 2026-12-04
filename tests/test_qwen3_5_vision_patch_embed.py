@@ -76,7 +76,8 @@ def test_loaded_patch_embedding_is_one_linear_in_the_compile_dtype(tmp_path, thr
 @pytest.mark.parametrize("model_cls, config_cls", MODEL_AND_CONFIG)
 def test_forward_feeds_the_linear_patches_plus_position_embeddings(tmp_path, model_cls, config_cls, dtype):
     """`forward` sends the encoder the linear patch embedding plus the position embeddings, for images and for video
-    frame pairs (t > 1); the NPU runtime is replaced by a stub that records its input."""
+    frame pairs (t > 1); the NPU runtime is replaced by a stub that records its input. Like the runtime, the stub
+    returns a new tensor and the test copies what it records: `forward` refills one set of input buffers per bucket."""
     model, hf_model = _loaded_vision(tmp_path, model_cls, config_cls, dtype=dtype)
     grid_thw = torch.tensor([[1, 4, 6], [2, 4, 4], [1, 2, 2]])
     num_patches = int(grid_thw.prod(-1).sum())
@@ -84,8 +85,8 @@ def test_forward_feeds_the_linear_patches_plus_position_embeddings(tmp_path, mod
     received = []
 
     def transformer(hidden_states, attn_mask, cos, sin):
-        received.append(hidden_states[: int(attn_mask[0, 0, 0].float().sum())])
-        return hidden_states[:: model.spatial_merge_unit]
+        received.append(hidden_states[: int(attn_mask[0, 0, 0].float().sum())].clone())
+        return hidden_states[:: model.spatial_merge_unit].clone()
 
     model.transformer = transformer
     with torch.no_grad():

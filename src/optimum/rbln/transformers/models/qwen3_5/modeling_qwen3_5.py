@@ -15,6 +15,7 @@
 import inspect
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -323,6 +324,17 @@ class RBLNQwen3_5ForCausalLM(RBLNQwen3_5TextModel, RBLNDecoderOnlyModelForCausal
     auto_model_class = AutoModelForCausalLM
 
 
+@dataclass
+class _VisionBucketInputs:
+    """The encoder input tensors of one vision bucket, refilled for every image (`_pad_hidden_states`)."""
+
+    hidden_states: torch.Tensor
+    cos: torch.Tensor
+    sin: torch.Tensor
+    attn_mask: torch.Tensor
+    valid_len: int = -1  # the image length the mask was last written for
+
+
 class RBLNQwen3_5VisionModel(RBLNModel):
     """Qwen3.5 vision encoder for RBLN — a Qwen3-VL-style vision tower WITHOUT deepstack.
 
@@ -357,6 +369,8 @@ class RBLNQwen3_5VisionModel(RBLNModel):
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
         # (h, w) -> interpolated position embeddings of one frame, least recently used first
         self._pos_embed_cache: OrderedDict[tuple[int, int], torch.Tensor] = OrderedDict()
+        # bucket (max_seq_len) -> the encoder input tensors every image of that bucket is copied into
+        self._bucket_inputs: dict[int, _VisionBucketInputs] = {}
 
         artifacts = torch.load(self.model_save_dir / self.subfolder / "torch_artifacts.pth", weights_only=False)
         self.patch_embed.load_state_dict(artifacts["patch_embed"])
@@ -486,32 +500,46 @@ class RBLNQwen3_5VisionModel(RBLNModel):
         with torch.no_grad():
             return (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
 
-    @staticmethod
     def _pad_hidden_states(
+        self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         max_seq_len: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        seq_len = hidden_states.shape[0]
-        valid_len = seq_len
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor, int]:
+        """The encoder inputs of one image or video frame, padded to its bucket `max_seq_len`: hidden states and
+        rotary cos / sin with zero rows after the image, and an attention mask that is one only between the image's
+        rows. cos / sin come back as [1, 1, max_seq_len, head_dim].
 
-        if seq_len < max_seq_len:
-            padding_size = max_seq_len - seq_len
-            hidden_padding = torch.zeros(padding_size, hidden_states.shape[-1], dtype=hidden_states.dtype)
-            hidden_states = torch.cat([hidden_states, hidden_padding], dim=0)
+        Each bucket keeps one set of these tensors, and every image of the bucket is copied into it, so a request
+        does not allocate and fault in new padded tensors and a new [1, 1, S, S] mask for every image. The mask is
+        rewritten only when the image length changes. This relies on the runtime reading its inputs when it runs and
+        returning a new output tensor (it never writes into or aliases the inputs), and on one caller at a time: an
+        encoder call that is still running while the next image is copied in would need a second set. The set is
+        allocated outside inference mode, so calls in and out of it (vLLM, HF generate) can both refill it.
+        """
+        cos, sin = position_embeddings
+        valid_len = hidden_states.shape[0]
+        inputs = self._bucket_inputs.get(max_seq_len)
+        if inputs is None:
+            with torch.inference_mode(False):
+                inputs = _VisionBucketInputs(
+                    hidden_states=hidden_states.new_zeros(max_seq_len, hidden_states.shape[-1]),
+                    cos=cos.new_zeros(1, 1, max_seq_len, cos.shape[-1]),
+                    sin=sin.new_zeros(1, 1, max_seq_len, sin.shape[-1]),
+                    attn_mask=torch.empty(1, 1, max_seq_len, max_seq_len, dtype=hidden_states.dtype),
+                )
+            self._bucket_inputs[max_seq_len] = inputs
 
-            cos, sin = position_embeddings
-            pos_padding = torch.zeros(padding_size, cos.shape[-1], dtype=cos.dtype)
-            cos = torch.cat([cos, pos_padding], dim=0)
-            sin = torch.cat([sin, pos_padding], dim=0)
-            position_embeddings = (cos, sin)
+        for buffer, image in ((inputs.hidden_states, hidden_states), (inputs.cos[0, 0], cos), (inputs.sin[0, 0], sin)):
+            buffer[:valid_len].copy_(image)
+            buffer[valid_len:].zero_()
+        if inputs.valid_len != valid_len:
+            inputs.attn_mask.fill_(1)
+            inputs.attn_mask[:, :, valid_len:, :] = 0
+            inputs.attn_mask[:, :, :, valid_len:] = 0
+            inputs.valid_len = valid_len
 
-        attn_mask = torch.ones(1, 1, max_seq_len, max_seq_len, dtype=hidden_states.dtype)
-        if valid_len < max_seq_len:
-            attn_mask[:, :, valid_len:, :] = 0
-            attn_mask[:, :, :, valid_len:] = 0
-
-        return hidden_states, position_embeddings, attn_mask, valid_len
+        return inputs.hidden_states, (inputs.cos, inputs.sin), inputs.attn_mask, valid_len
 
     def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         hidden_states = self.embed_patches(hidden_states)
@@ -553,12 +581,8 @@ class RBLNQwen3_5VisionModel(RBLNModel):
                 image_hidden, (image_cos, image_sin), max_seq_len
             )
 
-            output = self.transformer(
-                image_hidden,
-                attn_mask,
-                image_cos[None, None, :, :],
-                image_sin[None, None, :, :],
-            )
+            output = self.transformer(image_hidden, attn_mask, image_cos, image_sin)
+            # A new tensor per call (the runtime does not write into its inputs), so the next image may refill them.
             main_output = output[0] if isinstance(output, (list, tuple)) else output
             merged_valid_len = valid_len // self.spatial_merge_unit
             output_hidden_states.append(main_output[:merged_valid_len])
